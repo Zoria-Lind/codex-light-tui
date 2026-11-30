@@ -1,19 +1,21 @@
 """Regression coverage for independently running chats in one TUI."""
 
 import asyncio
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from rich.console import Console
 from textual.events import MouseScrollUp
 from textual.widgets import Input, OptionList, TextArea
 
 from backend import CodexError
 from dialogs import Approval, Picker, ProjectDialog, Questions, StatusDialog
 from main import CodexLight
-from transcript import ChatMessage
+from transcript import ChatMessage, markdown
 
 
 class TestApp(CodexLight):
@@ -527,6 +529,25 @@ async def exercise(app, backend, rows):
     print("PASS: parallel send, draft isolation, background questions, targeted stop, project form")
 
 
+def check_local_paths():
+    remote = "https://example.test/%E6%96%87%E6%A1%A3"
+    with TemporaryDirectory(prefix="tui-path-") as directory:
+        path = (Path(directory) / "中文 子目录" / "报告.txt").as_posix()
+        for suffix in ("", " $x^2$"):
+            output = StringIO()
+            Console(file=output, width=200).print(markdown(f"[报告](<{path}>) [网站]({remote}){suffix}"))
+            assert path in output.getvalue()
+            assert remote in output.getvalue()
+        image_path = Path(directory) / "中文 图片.png"
+        image_path.touch()
+        encoded = image_path.as_uri().removeprefix("file:///")
+        with patch("main.read_state", return_value={}):
+            app = TestApp()
+        app.transcript_widget("Codex", f"[图片]({encoded})")
+        assert Path(app.chat.images[-1]).samefile(image_path)
+    print("PASS: Unicode Markdown paths and image picker destinations")
+
+
 if __name__ == "__main__":
     launcher = Path(__file__).with_name("main.py")
     result = subprocess.run(
@@ -534,6 +555,7 @@ if __name__ == "__main__":
         capture_output=True, text=True, check=True, timeout=10,
     )
     assert "Codex Light TUI" in result.stdout and "--handoff-ready" in result.stdout
+    check_local_paths()
     for case in (run, run_commands, run_model_and_status, run_btw_resume, run_jump_latest):
         with TemporaryDirectory(prefix="tui-test-") as isolated, patch("btw_state.INDEX_PATH", Path(isolated) / "btw.json"):
             asyncio.run(asyncio.wait_for(case(), 20))

@@ -1,6 +1,6 @@
 # Codex Light TUI
 
-当前版本 **0.2.0** · [更新日志](CHANGELOG.md)
+当前版本 **0.2.1** · [更新日志](CHANGELOG.md)
 
 面向 Windows 的轻量终端客户端。它使用 Textual 显示界面，由本机安装的官方 Codex App Server 处理聊天、任务和审批。
 

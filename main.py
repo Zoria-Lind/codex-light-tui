@@ -28,7 +28,7 @@ from composer import Composer, copy_clipboard, read_clipboard
 from dialogs import Approval, PathDialog, Picker, ProjectDialog, Questions, Settings, StatusDialog
 from shared_state import RESIDENT_TASK, STATUS, read_endpoint
 from sidebar import catalog, desktop_preferences
-from transcript import ToolBlock, TranscriptPane, markdown, message_block, submitted_text, tool_detail
+from transcript import ToolBlock, TranscriptPane, local_link_path, markdown, message_block, submitted_text, tool_detail
 
 
 STATE_PATH = Path(__file__).with_name(".ui-state.json")
@@ -716,6 +716,9 @@ class CodexLight(App):
         if role == "Codex":
             for match in IMAGE_LINK.finditer(body):
                 path = match.group(1)
+                decoded = local_link_path(path) if "%" in path else None
+                if decoded and decoded != path and not Path(path).is_file():
+                    path = decoded
                 if not path.startswith(("https:", "http:")) and path not in self.chat.images:
                     self.chat.images.append(path)
                     self.chat.images = self.chat.images[-30:]

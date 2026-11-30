@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 from pathlib import PureWindowsPath
 import re
+from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -305,7 +306,26 @@ class MathMarkdown(Markdown):
             self.parsed.append(token)
 
 
+def local_link_path(destination):
+    """Decode a Markdown destination only when it is an absolute Windows path."""
+    if destination.startswith("//"):
+        return None  # Protocol-relative URLs are ambiguous with forward-slash UNC paths.
+    try:
+        path = unquote(destination, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(character) < 32 for character in path):
+        return None
+    return path if PureWindowsPath(path).is_absolute() else None
+
+
 def markdown(body):
     if "$" in body or r"\(" in body or r"\[" in body:
-        return MathMarkdown(body)
-    return Markdown(body, hyperlinks=False, code_theme="ansi_dark")
+        document = MathMarkdown(body)
+    else:
+        document = Markdown(body, hyperlinks=False, code_theme="ansi_dark")
+    for token in document.parsed:
+        for child in token.children or ():
+            if child.type == "link_open" and (path := local_link_path(child.attrGet("href") or "")):
+                child.attrSet("href", path)
+    return document
