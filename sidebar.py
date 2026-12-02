@@ -39,8 +39,9 @@ def desktop_preferences():
     return names, aliases, assignments, sections, state.get("sidebar-project-thread-orders", {})
 
 
-def catalog(projects, rows, preferences):
+def catalog(projects, rows, preferences, project_sections=None):
     names, aliases, assignments, sections, orders = preferences
+    project_sections = project_sections or {}
     by_id = {}
     by_key = {}
     roots = []
@@ -83,17 +84,22 @@ def catalog(projects, rows, preferences):
     grouped = []
     used = set()
     for section in sections:
+        section_id = section["id"]
         entries = []
         for key in section.get("itemKeys", []):
             project = by_key.get(key)
-            if project and project["id"] not in used:
+            if project and project["id"] not in used and project_sections.get(project["id"], section_id) == section_id:
                 entries.append(project)
                 used.add(project["id"])
+        for project_id, target in project_sections.items():
+            if target == section_id and project_id in by_id and project_id not in used:
+                entries.append(by_id[project_id])
+                used.add(project_id)
         if entries:
-            grouped.append((section["id"], section["name"], entries))
+            grouped.append((section_id, section["name"], entries))
     rest = [
         project for key, project in by_id.items()
-        if key not in used and (project["rows"] or not project["legacy"].startswith("g-p-"))
+        if key not in used and (key in project_sections or project["rows"] or not project["legacy"].startswith("g-p-"))
     ]
     if rest:
         grouped.append(("projects", "项目", rest))

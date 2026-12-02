@@ -51,7 +51,7 @@ def codex_executable(env):
     raise CodexError("找不到 Codex。请将 CODEX_LIGHT_EXE 指向官方 codex.exe。")
 
 
-CLIENT_VERSION = "0.2.1"
+CLIENT_VERSION = "0.3.0"
 
 
 class Backend:

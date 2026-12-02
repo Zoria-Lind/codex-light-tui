@@ -25,10 +25,13 @@ from textual.worker import WorkerCancelled
 from backend import Backend, CodexError, ConnectionInterrupted, codex_environment
 from btw import BtwPanel
 from composer import Composer, copy_clipboard, read_clipboard
-from dialogs import Approval, PathDialog, Picker, ProjectDialog, Questions, Settings, StatusDialog
+from dialogs import Approval, PathDialog, Picker, ProjectDialog, Questions, RenameDialog, Settings, StatusDialog
 from shared_state import RESIDENT_TASK, STATUS, read_endpoint
 from sidebar import catalog, desktop_preferences
 from transcript import ToolBlock, TranscriptPane, local_link_path, markdown, message_block, submitted_text, tool_detail
+from plugins import Plugins
+from skills import Skills
+import draft_store
 
 
 STATE_PATH = Path(__file__).with_name(".ui-state.json")
@@ -40,7 +43,8 @@ THREAD_LIST_OPTIONS = {
     "modelProviders": [], "sourceKinds": ["cli", "vscode", "appServer", "exec"],
 }
 QUESTION_CONFIG = {"features.default_mode_request_user_input": True}
-SLASH_COMMANDS = {"/compact": "压缩当前上下文", "/btw": "打开右侧支线", "/status": "查看状态与用量"}
+SLASH_COMMANDS = {"/compact": "压缩当前上下文", "/btw": "打开右侧支线", "/status": "查看状态与用量",
+                  "/plugins": "浏览和管理插件", "/skills": "查看和管理技能", "/rename": "重命名当前对话"}
 FOREST = Theme(
     name="codex-forest", primary="#24543d", secondary="#375747", accent="#87ba9c",
     foreground="#efefed", background="#121412", surface="#1a1e1a", panel="#202620",
@@ -63,11 +67,27 @@ def file_stamp(path):
         return None
 
 
-def read_state():
+def read_state(*, strict=False):
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not isinstance(state.get("project_sections", {}), dict):
+            raise ValueError("TUI 本地界面状态格式无效。")
+        return state
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+
+
+def write_state(state):
+    tmp = STATE_PATH.with_suffix(f".json.{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(STATE_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def clean_label(value):
@@ -78,6 +98,9 @@ def clean_label(value):
 class ChatState:
     current: dict | None = None
     draft: str = ""
+    saved_draft: tuple | None = None
+    old_draft_location: tuple | None = None
+    missing_files: set = field(default_factory=set)
     project_id: str | None = None
     model: str = ""
     effort: str = ""
@@ -95,6 +118,7 @@ class ChatState:
     busy: bool = False
     awaiting_turn: bool = False
     compacting: bool = False
+    renaming: bool = False
     compact_status: str = ""
     asking_enabled: bool = False
     loaded: bool = False
@@ -124,6 +148,7 @@ class CodexLight(App):
         self.handoff_ready = handoff_ready
         self.backend = Backend(self.backend_event)
         self.state = read_state()
+        self.project_sections = self.state.get("project_sections", {})
         self.expanded = set(self.state.get("expanded", []))
         self.rows = []
         self.projects = []
@@ -132,6 +157,7 @@ class CodexLight(App):
         self.chat = ChatState()
         self.chats = {}
         self.drafts = {}
+        self.draft_timer = None
         self.project_creation_keys = {}
         self.project = None
         self.models = []
@@ -173,7 +199,9 @@ class CodexLight(App):
                 tree.root.expand()
                 yield tree
                 yield Button("＋ 新聊天", id="new-chat")
-                yield Button("＋ 新建项目", id="new-project")
+                with Horizontal(id="sidebar-project-actions"):
+                    yield Button("＋ 新建项目", id="new-project")
+                    yield Button("移动分区", id="move-project", disabled=True, tooltip="先选中侧栏中的项目")
             with Vertical(id="main"):
                 with Horizontal(id="thread-bar"):
                     yield Label("选中一条聊天继续", id="thread-title")
@@ -244,7 +272,7 @@ class CodexLight(App):
         selected = self.screen.get_selected_text()
         if selected:
             try:
-                await copy_clipboard(selected)
+                await copy_clipboard(re.sub(r"[ \t]+(?=\r|\n|\Z)", "", selected))
                 self.status("已复制选中文字")
             except OSError as error:
                 self.status(error)
@@ -291,6 +319,8 @@ class CodexLight(App):
                     raise CodexError("未能接好桌面的聊天。")
                 self.status("已从共享后端打开桌面聊天。")
                 self.handoff_ready.touch(exist_ok=False)
+            elif not self.chat.current:
+                await self.restore_last_chat()
             elif self.backend.shared_url and self.chat.current and self.chat.current["id"]:
                 self.open_thread(self.chat.current["id"])
             if self.backend.shared_url:
@@ -377,7 +407,7 @@ class CodexLight(App):
                 raise CodexError("聊天列表分页游标重复，已保留上次索引。")
             seen.add(cursor)
 
-    def draw_tree(self, preserve_scroll=False):
+    def draw_tree(self, preserve_scroll=False, reveal_section=None):
         if self.closing or not self.screen_stack:
             return
         tree = next(self.screen_stack[0].query("#tree").results(Tree), None)
@@ -389,7 +419,9 @@ class CodexLight(App):
         )]
         scroll_y = tree.scroll_y
         collapsed = {(node.data or {}).get("section") for node in tree.root.children if not node.is_expanded}
+        collapsed.discard(reveal_section)
         tree.clear()
+        self.query_one("#move-project", Button).disabled = True
         def add_chats(node, chats):
             for row in chats:
                 name = clean_label(row.get("name") or row.get("preview") or "未命名聊天")
@@ -405,7 +437,7 @@ class CodexLight(App):
                 if self.chat.current and row["id"] == self.chat.current["id"]:
                     tree.move_cursor(leaf)
 
-        for key, name, projects in catalog(self.projects, rows, self.sidebar_preferences):
+        for key, name, projects in catalog(self.projects, rows, self.sidebar_preferences, self.project_sections):
             projects = [project for project in projects if not keyword or project["rows"]]
             if not projects:
                 continue
@@ -415,7 +447,9 @@ class CodexLight(App):
             for project in projects:
                 roots = project["roots"]
                 cwd = roots[0] if roots else ""
-                node = section.add(Text(project["name"]), {"project": cwd, "key": project["id"]})
+                node = section.add(Text(project["name"]), {
+                    "project": cwd, "key": project["id"], "project_section": key,
+                })
                 add_chats(node, project["rows"])
                 if keyword or project["id"] in self.expanded or any(root in self.expanded for root in roots):
                     node.expand()
@@ -457,6 +491,44 @@ class CodexLight(App):
         elif "id" in data:
             self.open_thread(data["id"])
 
+    @on(Tree.NodeHighlighted)
+    def highlight_tree_node(self, event):
+        node = self.query_one("#tree", Tree).cursor_node
+        if event.node is node:
+            self.query_one("#move-project", Button).disabled = (
+                not node.data or node.data.get("project_section") in (None, "other")
+            )
+
+    async def restore_last_chat(self):
+        try:
+            last = draft_store.read().get("last")
+            if isinstance(last, list) and len(last) == 2 and last[0] == "thread":
+                await self.open_thread(last[1]).wait()
+            elif isinstance(last, list) and len(last) == 3 and last[0] == "project":
+                await self.new_draft(last[2], last[1])
+        except (OSError, ValueError) as error:
+            self.status(f"草稿恢复失败 · {error}")
+
+    def save_draft(self, chat, *, active=False):
+        location = draft_store.key(chat)
+        if not location:
+            return True
+        if self.chat is chat:
+            chat.draft = self.query_one("#prompt", TextArea).text
+        snapshot = (chat.draft, tuple(chat.attachments))
+        changed = snapshot != chat.saved_draft or chat.old_draft_location is not None
+        if not (changed or active):
+            return True
+        try:
+            record = {"text": chat.draft, "files": chat.attachments} if changed else None
+            draft_store.update(location, record, active=active, previous=chat.old_draft_location)
+        except (OSError, ValueError) as error:
+            self.status(f"草稿尚未保存 · {error}")
+            return False
+        chat.saved_draft = snapshot
+        chat.old_draft_location = None
+        return True
+
     async def activate_chat(self, chat):
         if self.chat is chat:
             return
@@ -464,9 +536,21 @@ class CodexLight(App):
         log = self.query_one("#history", VerticalScroll)
         prompt = self.query_one("#prompt", TextArea)
         previous.draft = prompt.text
+        self.save_draft(previous)
         previous.scroll_y = None if log.is_vertical_scroll_end else log.scroll_y
+        if chat.saved_draft is None:
+            try:
+                stored = draft_store.read().get("drafts", {}).get(draft_store.encoded(draft_store.key(chat)))
+                if stored:
+                    chat.draft = stored["text"]
+                    chat.attachments = list(stored["files"])
+                    chat.missing_files = {p for p in chat.attachments if not Path(p).is_file()}
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.status(f"草稿恢复失败 · {error}")
+            chat.saved_draft = (chat.draft, tuple(chat.attachments))
         self.chat = chat
         prompt.load_text(chat.draft)
+        self.save_draft(chat, active=True)
         self.btw.set_parent(chat.current.get("id"))
         self.project = chat.current.get("cwd")
         title = chat.current.get("name") or chat.current.get("preview") or "新聊天"
@@ -705,7 +789,7 @@ class CodexLight(App):
         if kind == "userMessage":
             parts = [submitted_text(x.get("text") or "") if x.get("type") == "text" else x.get("path") or "[附件]"
                      for x in item.get("content", [])]
-            return "你", "\n".join(p for p in parts if p)[-14000:]
+            return "你", "\n".join(p for p in parts if p)
         if kind == "imageGeneration":
             path = item.get("savedPath")
             return ("Codex", f"[生成的图片](<{path}>)") if path else None
@@ -802,10 +886,13 @@ class CodexLight(App):
     def render_attachments(self):
         widget = self.query_one("#attachments", Label)
         label = Text(f"附件 {len(self.chat.attachments)}  ")
-        for index, path in enumerate(map(Path, self.chat.attachments)):
+        for index, filename in enumerate(self.chat.attachments):
+            path = Path(filename)
             if index:
                 label.append(" · ")
             label.append(path.name, style="bold #ffd866" if path.suffix.lower() in IMAGE_TYPES else None)
+            if filename in self.chat.missing_files:
+                label.append("（文件缺失）", style="yellow")
         widget.update(label)
         widget.display = bool(self.chat.attachments)
         self.query_one("#remove-attachment", Button).disabled = not self.chat.attachments
@@ -889,13 +976,14 @@ class CodexLight(App):
                 chat.busy for chat in [self.chat, *self.chats.values(), *self.drafts.values(), *self.btw.chats.values()]):
             self.status("请先停止或等待当前回复，再退出。")
             return
+        for chat in {self.chat, *self.chats.values(), *self.drafts.values()}:
+            if (chat is self.chat or chat.saved_draft is not None) and not self.save_draft(chat):
+                return
         self.closing = True
         try:
-            state = {"expanded": sorted(self.expanded), "sidebar_hidden": not self.query_one("#sidebar").display}
-            tmp = STATE_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(STATE_PATH)
-        except OSError as error:
+            write_state({**read_state(strict=True), "expanded": sorted(self.expanded),
+                         "sidebar_hidden": not self.query_one("#sidebar").display})
+        except (OSError, ValueError) as error:
             self.status(error)
         self.exit()
 
@@ -1026,6 +1114,7 @@ class CodexLight(App):
                 chat.attachments.append(path)
             if self.chat is chat:
                 self.render_attachments()
+            self.save_draft(chat)
         elif mode == "image":
             try:
                 os.startfile(path)
@@ -1052,10 +1141,12 @@ class CodexLight(App):
                     target.attachments.append(str(path))
                 elif text:
                     target.draft += text.replace("\r\n", "\n")
+                self.save_draft(target)
                 return
             prompt = self.query_one("#prompt", Composer)
             if path:
                 self.chat.attachments.append(str(path))
+                self.save_draft(self.chat)
                 self.render_attachments()
                 self.status("已粘贴图片。" if self.connected else "图片已加入草稿 · 后端已断开，F5 重连")
             elif text:
@@ -1084,23 +1175,67 @@ class CodexLight(App):
         if not self.connected:
             self.status("先连接 Codex 后端，再新建项目。")
             return
-        selection = await self.push_screen_wait(ProjectDialog(self.project or Path.cwd()))
+        selection = await self.push_screen_wait(ProjectDialog(self.project or Path.cwd(), self.section_choices()))
         if selection is None:
             return
-        name, path = selection
-        key = self.project_creation_keys.setdefault(selection, str(uuid4()))
+        name, path, section = selection
+        key = self.project_creation_keys.setdefault((name, path), str(uuid4()))
         try:
             result = await self.backend.request("project/create", {
                 "name": name, "roots": [{"path": path}], "idempotencyKey": key,
             })
-            project_id = result["project"]["id"]
+            project = result["project"]
+            project_id = project["id"]
         except (CodexError, OSError) as error:
             self.status(f"项目创建未确认：{error}")
             return
         self.expanded.add(project_id)
+        if not any(row["id"] == project_id for row in self.projects):
+            self.projects.append(project)
+        message = f"项目已创建 · {name}"
+        if section:
+            try:
+                self.place_project(project_id, section)
+            except (OSError, ValueError) as error:
+                message = f"项目已创建 · 分区未保存 · {error}"
+                self.draw_tree(preserve_scroll=True)
+        else:
+            self.draw_tree(preserve_scroll=True)
         self.load_threads(refresh_projects=True)
         await self.new_draft(path, project_id)
-        self.status(f"项目已创建 · {name}")
+        self.status(message)
+
+    def section_choices(self):
+        return [(section["name"], section["id"]) for section in self.sidebar_preferences[3]]
+
+    def place_project(self, project_id, section):
+        if section and not any(section_id == section for _, section_id in self.section_choices()):
+            raise ValueError("分区已不存在，请重新选择。")
+        state = read_state(strict=True)
+        updated = {**state.get("project_sections", {}), project_id: section}
+        write_state({**state, "project_sections": updated})
+        self.project_sections = updated
+        self.draw_tree(preserve_scroll=True, reveal_section=section or "projects")
+
+    @work(group="move-project", exclusive=True)
+    async def move_project(self):
+        node = self.query_one("#tree", Tree).cursor_node
+        data = (node.data or {}) if node else {}
+        current = data.get("project_section")
+        if current in (None, "other"):
+            return
+        choices = [("项目（移出分区）", ""), *self.section_choices()]
+        selected = current if current != "projects" else ""
+        target = await self.push_screen_wait(Picker("移动到分区", choices, selected))
+        if target is None or target == selected:
+            return
+        try:
+            self.place_project(data["key"], target)
+        except (OSError, ValueError) as error:
+            self.status(f"分区未保存 · {error}")
+            return
+        destination = next(label for label, value in choices if value == target) if target else "项目"
+        self.status(f"已移动到「{destination}」")
 
     @on(Button.Pressed)
     def button(self, event):
@@ -1119,6 +1254,8 @@ class CodexLight(App):
             self.show_pending_request(self.chat)
         elif clicked == "new-project":
             self.create_project()
+        elif clicked == "move-project":
+            self.move_project()
         elif clicked == "settings":
             self.action_settings()
         elif clicked in {"model-picker", "effort-picker"}:
@@ -1133,6 +1270,8 @@ class CodexLight(App):
             self.paste_clipboard()
         elif clicked == "clear-attachments":
             self.chat.attachments.clear()
+            self.chat.missing_files.clear()
+            self.save_draft(self.chat)
             self.render_attachments()
         elif clicked == "remove-attachment":
             self.remove_attachment()
@@ -1153,7 +1292,8 @@ class CodexLight(App):
             len(paths) - 1,
         ))
         if selection is not None and self.chat.current is current and self.chat.attachments == paths:
-            self.chat.attachments.pop(selection)
+            self.chat.missing_files.discard(self.chat.attachments.pop(selection))
+            self.save_draft(self.chat)
             self.render_attachments()
 
     def open_desktop(self):
@@ -1190,6 +1330,9 @@ class CodexLight(App):
 
     @on(TextArea.Changed, "#prompt")
     def update_slash_menu(self, event):
+        if self.draft_timer:
+            self.draft_timer.stop()
+        self.draft_timer = self.set_timer(0.5, lambda: self.save_draft(self.chat))
         menu = self.query_one("#slash-commands", OptionList)
         text = event.text_area.text
         choices = [Option(f"{key}   {label}", id=key) for key, label in SLASH_COMMANDS.items()
@@ -1229,8 +1372,69 @@ class CodexLight(App):
         elif command == "/status":
             self.show_status()
             prompt.focus()
+        elif command == "/plugins":
+            self.push_screen(Plugins(self.backend, self.project or str(Path.cwd())))
+        elif command == "/skills":
+            self.push_screen(Skills(self.backend, self.project or str(Path.cwd())))
+        elif command == "/rename":
+            chat = self.chat
+            tid = (chat.current or {}).get("id")
+            if not tid or not self.connected or self.connecting:
+                self.status("请先连接后端并打开一条已保存的聊天。")
+                return
+            if argument.strip():
+                self.rename_from_prompt(chat, tid, argument.strip(), prompt.text)
+                return
+            title = chat.current.get("name") or chat.current.get("preview") or ""
+            self.push_screen(RenameDialog(clean_label(title), lambda name: self.rename_thread(chat, tid, name)))
         prompt.clear()
         self.query_one("#slash-commands").display = False
+
+    def update_thread_name(self, tid, name):
+        changed = False
+        for row in self.rows:
+            if row["id"] == tid and row.get("name") != name:
+                row["name"] = name
+                changed = True
+        chat = self.chats.get(tid)
+        if chat:
+            chat.current["name"] = name
+            if self.chat is chat:
+                self.query_one("#thread-title", Label).update(Text(clean_label(name)))
+        if changed:
+            self.draw_tree(preserve_scroll=True)
+
+    async def rename_thread(self, chat, tid, name):
+        if chat.renaming:
+            raise CodexError("这条聊天正在改名。")
+        if not self.connected or self.connecting:
+            raise CodexError("后端未连接。按 F5 重连后可重试。")
+        chat.renaming = True
+        try:
+            if self.chat is chat:
+                self.status("正在保存新标题…")
+            await self.backend.request("thread/name/set", {"threadId": tid, "name": name})
+            self.update_thread_name(tid, name)
+            self.load_threads(automatic=True)
+            if self.chat is chat:
+                self.status("对话已重命名")
+        finally:
+            chat.renaming = False
+
+    @work
+    async def rename_from_prompt(self, chat, tid, name, original):
+        try:
+            await self.rename_thread(chat, tid, name)
+        except (CodexError, OSError) as error:
+            self.status(f"改名失败，输入已保留 · {error}")
+            return
+        if self.chat is chat:
+            prompt = self.query_one("#prompt", TextArea)
+            if prompt.text == original:
+                prompt.clear()
+        elif chat.draft == original:
+            chat.draft = ""
+            self.save_draft(chat)
 
     def compact_feedback(self, chat, message):
         chat.compact_status = message
@@ -1275,7 +1479,7 @@ class CodexLight(App):
         prompt = self.query_one("#prompt", TextArea)
         parts = prompt.text.split(maxsplit=1)
         if prompt.text.startswith("/") and "\n" not in prompt.text and parts and (
-                parts[0] == "/btw" or (len(parts) == 1 and parts[0] in SLASH_COMMANDS)):
+                parts[0] in {"/btw", "/rename"} or (len(parts) == 1 and parts[0] in SLASH_COMMANDS)):
             self.run_slash_command(parts[0], parts[1] if len(parts) > 1 else "")
             return
         menu = self.query_one("#slash-commands", OptionList)
@@ -1302,7 +1506,13 @@ class CodexLight(App):
         original = prompt.text
         text = original.strip()
         files = list(chat.attachments)
+        chat.missing_files = {p for p in chat.missing_files if p in files and not Path(p).is_file()}
+        if chat.missing_files:
+            self.status("草稿附件缺失，请移除或重新选择后再发送。")
+            return
         if not text and not files:
+            return
+        if not self.save_draft(chat):
             return
         chat.compact_status = ""
         chat.busy = chat.awaiting_turn = True
@@ -1345,6 +1555,7 @@ class CodexLight(App):
                 if chat.project_id:
                     start["projectId"] = chat.project_id
                 started = await self.backend.request("thread/start", start)
+                chat.old_draft_location = draft_store.key(chat)
                 chat.current = started["thread"]
                 tid = chat.current["id"]
                 if self.chat is chat:
@@ -1353,6 +1564,9 @@ class CodexLight(App):
                 self.subscriptions.add(tid)
                 chat.asking_enabled = True
                 self.drafts = {key: value for key, value in self.drafts.items() if value is not chat}
+                if not self.save_draft(chat):
+                    self.reset_turn(chat)
+                    return
             submitting = True
             result = await self.backend.request("turn/start", {**params, "threadId": tid})
             if params.get("model") and params["model"] != chat.server_model:
@@ -1380,6 +1594,7 @@ class CodexLight(App):
             elif chat.draft == original:
                 chat.draft = ""
             chat.attachments[:] = [file for file in chat.attachments if file not in files]
+            self.save_draft(chat)
             if self.chat is chat:
                 self.render_attachments()
             self.load_threads(automatic=True)
@@ -1485,16 +1700,14 @@ class CodexLight(App):
         elif method == "account/rateLimits/updated":
             self.quota = params.get("rateLimits") or {}
             self.update_usage()
+        elif method == "thread/name/updated":
+            name = params.get("threadName") or params.get("name")
+            if tid and name:
+                self.update_thread_name(tid, name)
         elif chat is not None:
             current = self.chat is chat
             if method == "serverRequest/resolved":
                 self.resolve_request(chat, params.get("requestId"))
-            elif method == "thread/name/updated":
-                name = params.get("threadName") or params.get("name")
-                if name:
-                    chat.current["name"] = name
-                    if current:
-                        self.query_one("#thread-title", Label).update(Text(clean_label(name)))
             elif method == "thread/tokenUsage/updated":
                 chat.usage = params["tokenUsage"]
                 if current:

@@ -214,9 +214,64 @@ class ChatMessage(Static):
         return self.render_content(max(1, self.content_size.width))
 
 
+class UserMessage(ChatMessage):
+    FOLD_AFTER = 8
+    PREVIEW_LINES = 4
+
+    def __init__(self, body):
+        super().__init__("你", body)
+        self.expanded = False
+        self.preview_width = None
+        self.preview = None
+        self.click_origin = None
+
+    def render_content(self, width):
+        if self.preview_width != width:
+            # The label occupies the first line. Only the first eight body lines
+            # need measuring, since a ninth explicit line always triggers folding.
+            parts = self.message.plain.split("\n", self.FOLD_AFTER + 1)
+            lines = Content("\n".join(parts[1:self.FOLD_AFTER + 1])).wrap(width)
+            self.preview = None
+            if len(parts) > self.FOLD_AFTER + 1 or len(lines) > self.FOLD_AFTER:
+                label = Content.styled("你", "#c2c5cb dim")
+                hint = Content.styled("▸ 展开全文", "#a8cbb7").truncate(width)
+                self.preview = Content("\n").join([label, *lines[:self.PREVIEW_LINES], hint])
+            self.preview_width = width
+
+        if self.preview is None:
+            return super().render_content(width)
+        if not self.expanded:
+            return self.preview
+        if self.cached_width != width:
+            full = super().render_content(width)
+            label = Content.styled("你  ▾ 收起全文", "#a8cbb7").truncate(width)
+            self.cached_content = label + full[len("你"):]
+        return self.cached_content
+
+    def on_mouse_down(self, event):
+        self.click_origin = event.screen_offset if event.button == 1 else None
+
+    def on_mouse_move(self, event):
+        if event.screen_offset != self.click_origin:
+            self.click_origin = None
+
+    def on_click(self, event):
+        if self.preview is None or event.button != 1 or event.screen_offset != self.click_origin:
+            return
+        event.stop()
+        self.expanded = not self.expanded
+        if isinstance(self.parent, VerticalScroll):
+            self.parent.release_anchor()
+            if not self.expanded and self.region.y < self.parent.content_region.y:
+                self.parent.scroll_to(y=self.virtual_region.y, animate=False)
+        self.refresh(layout=True)
+
+
 def message_block(role, body):
     if isinstance(body, ToolDetail):
         return ToolBlock(body)
+    if role == "你":
+        return UserMessage(body)
     return ChatMessage(role, body)
 
 

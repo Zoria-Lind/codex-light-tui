@@ -1,10 +1,12 @@
 from pathlib import Path
 
 from rich.text import Text
-from textual import on
+from textual import on, work
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Select, Static
+
+from backend import CodexError
 
 
 class CancellableDialog(ModalScreen):
@@ -121,6 +123,57 @@ class PathDialog(CancellableDialog):
         self.dismiss(str(path))
 
 
+class RenameDialog(CancellableDialog):
+    def __init__(self, title, save_title):
+        super().__init__()
+        self.original_title = title
+        self.save_title = save_title
+        self.saving = False
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Label("重命名对话")
+            yield Input(self.original_title, placeholder="新标题", id="rename-title")
+            yield Label("", id="rename-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("取消", id="cancel-dialog")
+                yield Button("保存", id="rename-save", variant="primary")
+
+    async def action_dismiss(self, result=None):
+        if not self.saving:
+            await super().action_dismiss(result)
+
+    @on(Input.Submitted, "#rename-title")
+    @on(Button.Pressed, "#rename-save")
+    @work
+    async def save(self):
+        if self.saving or not self.is_attached:
+            return
+        title = self.query_one("#rename-title", Input)
+        error = self.query_one("#rename-error", Label)
+        name = title.value.strip()
+        if not name:
+            error.update("请输入新标题。")
+            title.focus()
+            return
+        self.saving = True
+        save = self.query_one("#rename-save", Button)
+        cancel = self.query_one("#cancel-dialog", Button)
+        title.disabled = save.disabled = cancel.disabled = True
+        error.update("正在保存…")
+        try:
+            await self.save_title(name)
+        except (CodexError, OSError) as failure:
+            error.update(Text(f"改名失败 · {failure}"))
+        else:
+            self.dismiss()
+        finally:
+            self.saving = False
+            if self.is_attached:
+                title.disabled = save.disabled = cancel.disabled = False
+                title.focus()
+
+
 class Approval(ModalScreen):
     BINDINGS = [("escape", "leave", "返回")]
 
@@ -151,15 +204,19 @@ class Approval(ModalScreen):
 
 
 class ProjectDialog(CancellableDialog):
-    def __init__(self, directory):
+    def __init__(self, directory, sections=()):
         super().__init__()
         self.directory = str(directory)
+        self.sections = sections
 
     def compose(self):
         with Vertical(classes="dialog"):
             yield Label("新建本地 Codex 项目")
             yield Input(placeholder="项目名称", id="project-name")
             yield Input(placeholder="现有目录路径", id="project-path", value=self.directory)
+            if self.sections:
+                yield Select([("放入「项目」", ""), *self.sections], value="", allow_blank=False,
+                             id="project-section")
             yield Label("", id="path-error")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("取消", id="cancel-dialog")
@@ -179,7 +236,8 @@ class ProjectDialog(CancellableDialog):
         except (OSError, ValueError, RuntimeError):
             self.query_one("#path-error", Label).update("请输入项目名称和有效的本地目录。")
             return
-        self.dismiss((name, str(path)))
+        section = self.query_one("#project-section", Select).value if self.sections else ""
+        self.dismiss((name, str(path), section))
 
 
 class Questions(CancellableDialog):

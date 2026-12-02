@@ -6,3 +6,4 @@
 .pasted-images/
 .shared-runtime/
 __pycache__/
+.main-drafts.*

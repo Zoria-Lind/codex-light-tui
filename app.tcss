@@ -7,6 +7,8 @@ Input, Select { background: $background; }
 #body { height: 1fr; }
 #sidebar { width: 35; max-width: 38%; height: 1fr; background: $surface; border-right: solid #323a33; padding: 0 1; }
 #sidebar Button { width: 100%; }
+#sidebar-project-actions { height: 3; }
+#sidebar-project-actions Button { width: 1fr; }
 #btw-panel { width: 45; max-width: 41%; height: 1fr; border-left: solid #323a33; padding: 0 1; }
 #btw-live { display: none; }
 #btw-status { height: 1; padding: 0 3; color: #87ba9c; text-overflow: ellipsis; }
@@ -53,8 +55,22 @@ ModalScreen { align: center middle; background: #121412 75%; }
 Picker { align: right bottom; padding: 0 1 3 0; }
 Picker .dialog { width: 48; max-height: 90%; }
 #picker-options { height: auto; max-height: 13; }
-#path-error { color: #f38ba8; }
+#path-error, #rename-error { color: #f38ba8; }
 .question-page { height: auto; }
 .question-page Static { margin-bottom: 1; }
 .answer-choice { width: 100%; }
 #question-error { color: #f38ba8; }
+.plugins-dialog { width: 104; height: 28; max-width: 96%; max-height: 94%; }
+#plugins-header, #skills-header, .plugins-actions { height: 3; }
+#plugins-title, #skills-title, #plugins-count { width: 1fr; height: 3; content-align: left middle; }
+#plugins-title, #skills-title { text-style: bold; }
+#plugins-count { color: $text-muted; content-align: center middle; }
+#plugins-body, #skills-body { height: 1fr; }
+#plugins-browser, #skills-browser { width: 5fr; min-width: 0; }
+#plugins-detail, #skills-detail { width: 5fr; min-width: 0; padding-left: 2; border-left: solid #323a33; }
+.plugins-narrow #plugins-detail, .plugins-narrow #skills-detail { padding-left: 0; border-left: none; }
+#plugins-search, #plugins-options, #skills-search, #skills-options { margin-right: 1; }
+#plugins-options, #plugins-about, #skills-options, #skills-about { height: 1fr; }
+#plugins-options > .option-list--option-highlighted, #skills-options > .option-list--option-highlighted { background: #293930; }
+Button.plugin-tab-active { color: #a9c4b0; }
+#plugins-status, #skills-status { height: 2; color: #a9c4b0; text-overflow: ellipsis; }

@@ -9,12 +9,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from rich.console import Console
-from textual.events import MouseScrollUp
-from textual.widgets import Input, OptionList, TextArea
+from textual.events import MouseDown, MouseMove, MouseScrollUp, MouseUp
+from textual.widgets import Button, Input, OptionList, Select, TextArea, Tree
 
-from backend import CodexError
-from dialogs import Approval, Picker, ProjectDialog, Questions, StatusDialog
+from backend import CodexError, ConnectionInterrupted
+import draft_store
+from dialogs import Approval, Picker, ProjectDialog, Questions, RenameDialog, StatusDialog
 from main import CodexLight
+from plugins import PAGE_SIZE, Plugins
+from skills import Skills
 from transcript import ChatMessage, markdown
 
 
@@ -143,7 +146,7 @@ async def run_commands():
             main.attachments.append("keep.png")
             prompt.focus()
             await pilot.press("slash")
-            assert menu.display and menu.option_count == 3
+            assert menu.display and menu.option_count == 6
             await pilot.press("escape")
             assert not menu.display and prompt.text == "/"
             prompt.load_text("/c")
@@ -548,6 +551,458 @@ def check_local_paths():
     print("PASS: Unicode Markdown paths and image picker destinations")
 
 
+async def run_plugins():
+    catalog_size = 12801
+    rows = [dict(id=f"fixture-{i:03d}@test", name=f"fixture-{i:03d}", installed=False, enabled=False,
+                 interface={"displayName": f"文档插件 {i:05d}"}) for i in range(catalog_size)]
+    target = rows[-1]
+
+    class PluginBackend(TestBackend):
+        async def request(self, method, params=None):
+            if method in {"plugin/list", "plugin/installed"}:
+                catalog = [row.copy() for row in rows if method == "plugin/list" or row["installed"]]
+                return {"marketplaces": [{"name": "test", "path": None, "plugins": catalog}]}
+            if method == "plugin/install":
+                assert params == {"pluginName": target["name"], "remoteMarketplaceName": "test"}
+                target.update(installed=True, enabled=True)
+                return {"appsNeedingAuth": [{"id": "demo", "name": "连接文档", "installUrl": "https://example.test/connect"}]}
+            if method == "config/value/write":
+                assert params["keyPath"] == f'plugins."{target["id"]}".enabled'
+                target["enabled"] = params["value"]
+                return {}
+            if method == "plugin/uninstall":
+                assert params == {"pluginId": target["id"]}
+                target.update(installed=False, enabled=False)
+                return {}
+            if method == "plugin/read":
+                return {"plugin": {"description": "详情来自后端", "apps": []}}
+            return await super().request(method, params)
+
+    async def wait_for(pilot, condition):
+        async with asyncio.timeout(4):
+            while not condition():
+                await pilot.pause(.025)
+
+    def approval_ready(app):
+        return isinstance(app.screen, Approval) and any(button.region.width for button in app.screen.query("#accept"))
+
+    with patch("main.read_state", return_value={}), patch("plugins.webbrowser.open") as open_url:
+        app = TestApp()
+        app.backend = PluginBackend(app, {})
+        async with app.run_test(size=(63, 33)) as pilot:
+            app.run_slash_command("/plugins")
+            await wait_for(pilot, lambda: isinstance(app.screen, Plugins) and
+                           any(button.region.width and not button.disabled for button in app.screen.query("#plugins-browse")))
+            dialog = app.screen
+            options = dialog.query_one("#plugins-options", OptionList)
+            assert not options.option_count
+            await pilot.click("#plugins-browse")
+            await wait_for(pilot, lambda: options.option_count == PAGE_SIZE)
+            await pilot.click("#plugins-next")
+            assert dialog.page == 1 and options.option_count == PAGE_SIZE
+            search = dialog.query_one("#plugins-search", Input)
+            search.value = f"文档 {catalog_size - 1:05d}"
+            await wait_for(pilot, lambda: options.option_count == 1)
+            options.focus()
+            await pilot.press("enter")
+            await wait_for(pilot, lambda: dialog.detail_open and dialog.detail.get("description"))
+            assert not dialog.query_one("#plugins-browser").display
+            await pilot.press("escape")
+            assert dialog.query_one("#plugins-browser").display
+            await pilot.resize_terminal(110, 36)
+            await wait_for(pilot, lambda: not dialog.narrow and dialog.query_one("#plugins-detail").display)
+            await pilot.click("#plugins-change")
+            await wait_for(pilot, lambda: approval_ready(app))
+            assert await pilot.click("#accept")
+            await wait_for(pilot, lambda: not dialog.busy and dialog.selected.installed)
+            await pilot.click("#plugins-auth")
+            await wait_for(pilot, lambda: isinstance(app.screen, Picker) and
+                           any(listing.has_focus for listing in app.screen.query(OptionList)))
+            await pilot.press("enter")
+            await wait_for(pilot, lambda: not dialog.busy)
+            open_url.assert_called_once_with("https://example.test/connect")
+            await pilot.click("#plugins-change")
+            await wait_for(pilot, lambda: not dialog.busy and not dialog.selected.enabled)
+            await pilot.click("#plugins-remove")
+            await wait_for(pilot, lambda: approval_ready(app))
+            assert await pilot.click("#accept")
+            await wait_for(pilot, lambda: not dialog.busy and not dialog.selected.installed)
+            await pilot.press("escape")
+            assert not isinstance(app.screen, Plugins)
+    print("PASS: plugins search, pagination, narrow detail, install, authorization, toggle and uninstall")
+
+
+async def run_skills():
+    repo_skill = dict(name="duplicate", scope="repo", path="C:/fixture/.agents/skills/duplicate/SKILL.md",
+                      description="项目专用", enabled=True)
+    user_skill = dict(name="duplicate", scope="user", path="C:/fixture/home/skills/duplicate/SKILL.md",
+                      description="个人可用", enabled=True)
+    plugin_skill = dict(name="bundled", scope="user", path="C:/fixture/plugin/SKILL.md",
+                        description="随插件提供", enabled=True, pluginId="fixture@test")
+    rows = [repo_skill, user_skill, plugin_skill]
+
+    class SkillBackend(TestBackend):
+        fail_next_list = False
+        fail_next_write = False
+
+        async def request(self, method, params=None):
+            if method == "skills/list":
+                assert params["cwds"] == [str(Path.cwd())]
+                if self.fail_next_list:
+                    self.fail_next_list = False
+                    assert params["forceReload"]
+                    raise CodexError("fixture list failed")
+                return {"data": [{"skills": [row.copy() for row in rows], "errors": []}]}
+            if method == "skills/config/write":
+                assert params["path"] == user_skill["path"]
+                if self.fail_next_write:
+                    self.fail_next_write = False
+                    raise CodexError("fixture write failed")
+                user_skill["enabled"] = params["enabled"]
+                return {"effectiveEnabled": user_skill["enabled"]}
+            return await super().request(method, params)
+
+    with patch("main.read_state", return_value={}):
+        app = TestApp()
+        app.backend = SkillBackend(app, {})
+        async with app.run_test(size=(65, 34)) as pilot:
+            app.run_slash_command("/skills")
+            await pilot.pause()
+            dialog = app.screen
+            assert isinstance(dialog, Skills) and not dialog.busy
+            browser = dialog.query_one("#skills-browser")
+            options = dialog.query_one("#skills-options", OptionList)
+            search = dialog.query_one("#skills-search", Input)
+            search.value = "duplicate 个人"
+            await pilot.pause()
+            assert options.option_count == 1
+            await pilot.press("enter", "enter")
+            assert dialog.selected_path == user_skill["path"] and not browser.display
+            app.backend.fail_next_write = True
+            await pilot.click("#skills-toggle")
+            await pilot.pause()
+            assert user_skill["enabled"] and "fixture write failed" in str(dialog.query_one("#skills-status").content)
+            dialog.query_one("#skills-toggle", Button).press()
+            await pilot.pause()
+            assert not dialog.catalog[user_skill["path"]]["enabled"] and repo_skill["enabled"]
+            await pilot.press("escape")
+            assert browser.display and app.screen is dialog
+
+            await pilot.resize_terminal(110, 36)
+            search.value = "随插件"
+            await pilot.pause()
+            options.focus()
+            await pilot.press("enter")
+            assert browser.display and dialog.query_one("#skills-detail").display
+            assert not dialog.query_one("#skills-toggle").display
+            app.backend.fail_next_list = True
+            await pilot.click("#skills-refresh")
+            await pilot.pause()
+            assert len(dialog.catalog) == 3 and "fixture list failed" in str(dialog.query_one("#skills-status").content)
+            dialog.query_one("#skills-refresh", Button).press()
+            await pilot.pause()
+            assert "fixture list failed" not in str(dialog.query_one("#skills-status").content)
+            await pilot.press("escape")
+            assert app.screen is not dialog
+    print("PASS: skills search, narrow back, exact-path toggle, plugin ownership and failure recovery")
+
+
+async def run_rename():
+    rows = {tid: {"id": tid, "name": tid, "cwd": str(Path.cwd()), "updatedAt": 1} for tid in ("a", "b")}
+    saving = asyncio.Event()
+    release = asyncio.Event()
+
+    class RenameBackend(TestBackend):
+        async def request(self, method, params=None):
+            if method != "thread/name/set":
+                return await super().request(method, params)
+            tid, name = params["threadId"], params["name"]
+            assert tid == "a"
+            if name == "被拒绝的标题":
+                raise CodexError("fixture rejected")
+            if name == "切换中保存":
+                saving.set()
+                await release.wait()
+            rows[tid]["name"] = name
+            return {}
+
+    with patch("main.read_state", return_value={}):
+        app = TestApp()
+        app.backend = RenameBackend(app, rows)
+        async with app.run_test(size=(120, 36)) as pilot:
+            app.rows = [dict(row) for row in rows.values()]
+            app.connected = True
+            await app.open_thread("a").wait()
+            prompt = app.query_one("#prompt", TextArea)
+            prompt.load_text("/rename 被拒绝的标题")
+            await app.action_send_prompt().wait()
+            await app.workers.wait_for_complete()
+            assert prompt.text == "/rename 被拒绝的标题" and rows["a"]["name"] == "a"
+
+            prompt.load_text("/rename")
+            await app.action_send_prompt().wait()
+            await pilot.pause()
+            assert isinstance(app.screen, RenameDialog)
+            assert app.screen.query_one("#rename-title", Input).value == "a"
+            await pilot.press("escape")
+            assert rows["a"]["name"] == "a" and not isinstance(app.screen, RenameDialog)
+
+            app.run_slash_command("/rename")
+            await pilot.pause()
+            title = app.screen.query_one("#rename-title", Input)
+            title.value = "被拒绝的标题"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert isinstance(app.screen, RenameDialog) and title.value == "被拒绝的标题"
+            title.value = "中文标题"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, RenameDialog)
+            assert str(app.query_one("#thread-title").content) == "中文标题"
+            assert next(row["name"] for row in app.rows if row["id"] == "a") == "中文标题"
+
+            prompt.load_text("/rename 切换中保存")
+            await app.action_send_prompt().wait()
+            await saving.wait()
+            await app.open_thread("b").wait()
+            prompt.load_text("另一条聊天的草稿")
+            release.set()
+            await app.workers.wait_for_complete()
+            assert rows["a"]["name"] == "切换中保存" and rows["b"]["name"] == "b"
+            assert prompt.text == "另一条聊天的草稿"
+            await app.open_thread("a").wait()
+            assert str(app.query_one("#thread-title").content) == "切换中保存" and not prompt.text
+            assert not any(method == "turn/start" for method, _ in app.backend.requests)
+    print("PASS: rename modal, cancellation, failure retention and target isolation")
+
+
+async def run_copy_selection():
+    with patch("main.read_state", return_value={}), patch("main.copy_clipboard") as clipboard:
+        app = TestApp()
+        async with app.run_test(size=(120, 36)) as pilot:
+            cases = (
+                ("    中文  标题    \r\n \t\r\n\t正文 \n", "    中文  标题\r\n\r\n\t正文\n"),
+                ("  缩进\t中间\t", "  缩进\t中间"),
+            )
+            for selected, expected in cases:
+                with patch.object(app.screen, "get_selected_text", return_value=selected):
+                    await pilot.press("ctrl+c")
+                    await app.workers.wait_for_complete()
+                clipboard.assert_awaited_once_with(expected)
+                clipboard.reset_mock()
+    print("PASS: clipboard strips trailing horizontal whitespace and preserves line breaks and indentation")
+
+
+async def run_long_user_messages():
+    panels = (
+        ("#history", "中文开头保留\n" + "完整一行\n" * 3_000 + "全文末尾保留"),
+        ("#btw-history", "支线开头保留" + "中文自动换行" * 100 + "支线末尾保留"),
+    )
+    with patch("main.read_state", return_value={}), patch("main.copy_clipboard") as clipboard:
+        app = TestApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.set_btw_visible(True)
+            for selector, body in panels:
+                log = app.query_one(selector)
+                item = {"type": "userMessage", "content": [{"type": "text", "text": body}]}
+                await log.mount(app.transcript_widget(*app.item_text(item)))
+                await pilot.pause()
+                row = log.children[-1]
+                assert row.render().plain.splitlines()[1].startswith(body[:6])
+                assert len(row.render().plain.splitlines()) == 6
+                assert "展开全文" in row.render().plain
+                await pilot.click(row, offset=(2, 2))
+                assert row.render().plain.partition("\n")[2] == body
+
+                # Use the normal App event path so mouse-up may also generate a Click.
+                x, y = row.region.offset
+                for event, dx, button in ((MouseDown, 2, 1), (MouseMove, 10, 0), (MouseUp, 10, 1)):
+                    await app.on_event(event(app, x + dx, y + 2, 0, 0, button, False, False, False))
+                    await pilot.pause()
+                assert row.expanded
+                await pilot.press("ctrl+c")
+                await app.workers.wait_for_complete()
+                clipboard.assert_awaited_once_with(body[:5])
+                clipboard.reset_mock()
+
+                # Collapse while the message's first lines are above the viewport.
+                await log.mount(*(app.transcript_widget("Codex", f"后续回复 {index}") for index in range(16)))
+                log.scroll_to(y=12, animate=False, immediate=True)
+                await pilot.pause()
+                visible_y = max(log.content_region.y - row.region.y, 1)
+                assert row.region.y < log.content_region.y
+                await pilot.click(row, offset=(2, visible_y))
+                assert not row.expanded and "展开全文" in row.render().plain
+                assert row.region.y >= log.content_region.y
+
+            log = app.query_one("#history")
+            await log.mount(app.transcript_widget("你", "短消息\n" * 7 + "第八行"),
+                            app.transcript_widget("Codex", "普通回复\n\n" * 12))
+            await pilot.pause()
+            short, reply = list(log.children)[-2:]
+            assert "展开全文" not in short.render().plain and "第八行" in short.render().plain
+            assert "展开全文" not in reply.render().plain
+    print("PASS: long user messages fold in main and BTW, retain all text, and preserve drag-to-copy")
+
+
+async def run_project_sections():
+    empty = {"id": "empty", "name": "空分区", "itemKeys": []}
+    desktop = {"id": "desktop", "name": "桌面分区", "itemKeys": ["codex:project:existing"]}
+    sections = [empty, desktop]
+    preferences = ({}, {}, {}, sections, {})
+    projects = {"existing": {"id": "existing", "name": "已有项目", "roots": [{"path": str(Path.cwd())}]}}
+
+    class ProjectBackend(TestBackend):
+        async def request(self, method, params=None):
+            if method == "project/create":
+                assert "sectionId" not in params
+                projects["created"] = {"id": "created", **params}
+                return {"project": projects["created"]}
+            if method == "project/list":
+                return {"data": list(projects.values())}
+            return await super().request(method, params)
+
+    def locate(app, project_id):
+        tree = app.query_one("#tree", Tree)
+        return next(node for group in tree.root.children for node in group.children
+                    if (node.data or {}).get("key") == project_id)
+
+    async def mounted(pilot, app, selector):
+        async with asyncio.timeout(3):
+            while not (widget := next(iter(app.screen.query(selector)), None)) or not widget.region:
+                await pilot.pause(.02)
+            return widget
+
+    async def select_move(pilot, app, project_id):
+        app.query_one("#tree", Tree).move_cursor(locate(app, project_id))
+        await pilot.pause()
+        button = app.query_one("#move-project", Button)
+        assert not button.disabled
+        async with asyncio.timeout(2):
+            while button.has_class("-active"):
+                await pilot.pause(.02)
+        assert await pilot.click("#move-project")
+        return await mounted(pilot, app, "#picker-options")
+
+    with TemporaryDirectory() as directory, patch("main.STATE_PATH", Path(directory) / ".ui-state.json") as path, \
+            patch("main.desktop_preferences", return_value=preferences):
+        app = TestApp()
+        app.backend = ProjectBackend(app, {})
+        async with app.run_test(size=(120, 36)) as pilot:
+            app.connected = True
+            await app.load_threads(refresh_projects=True).wait()
+            assert locate(app, "existing").parent.data["section"] == "desktop"
+            create = app.create_project()
+            name = await mounted(pilot, app, "#project-name")
+            name.value = "新项目"
+            app.screen.query_one("#project-section", Select).value = "empty"
+            name.focus()
+            await pilot.press("enter")
+            await create.wait()
+            await app.workers.wait_for_complete()
+            assert locate(app, "created").parent.data["section"] == "empty"
+
+            options = await select_move(pilot, app, "existing")
+            options.highlighted = 1
+            with patch("main.write_state", side_effect=OSError("fixture state write failed")):
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+            assert locate(app, "existing").parent.data["section"] == "desktop"
+            assert "fixture state write failed" in str(app.query_one("#status").content)
+
+            options = await select_move(pilot, app, "existing")
+            options.highlighted = 1
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert locate(app, "existing").parent.data["section"] == "empty"
+            assert path.is_file()
+
+        reopened = TestApp()
+        reopened.backend = ProjectBackend(reopened, {})
+        async with reopened.run_test(size=(120, 36)) as pilot:
+            reopened.connected = True
+            await reopened.load_threads(refresh_projects=True).wait()
+            assert locate(reopened, "created").parent.data["section"] == "empty"
+            assert locate(reopened, "existing").parent.data["section"] == "empty"
+            options = await select_move(pilot, reopened, "existing")
+            options.highlighted = 0
+            await pilot.press("enter")
+            await reopened.workers.wait_for_complete()
+            assert locate(reopened, "existing").parent.data["section"] == "projects"
+            reopened.sidebar_preferences = ({}, {}, {}, [desktop], {})
+            reopened.draw_tree()
+            assert locate(reopened, "created").parent.data["section"] == "projects"
+    print("PASS: project assignment, empty section, existing move, failed save, restart and deleted section")
+
+
+async def run_draft_recovery():
+    folder = draft_store.PATH.parent
+    rows = {"a": {"id": "a", "name": "已有聊天", "cwd": str(folder), "updatedAt": 1}}
+    attachment = folder / "练习.txt"
+    attachment.write_text("fixture", encoding="utf-8")
+
+    class RecoveryBackend(TestBackend):
+        reject = False
+
+        async def request(self, method, params=None):
+            if method == "turn/start" and self.reject:
+                raise ConnectionInterrupted("fixture disconnect")
+            return await super().request(method, params)
+
+    def client():
+        app = TestApp()
+        app.connected = True
+        app.backend = RecoveryBackend(app, rows)
+        return app
+
+    first = client()
+    async with first.run_test() as pilot:
+        await first.open_thread("a").wait()
+        prompt = first.query_one("#prompt", TextArea)
+        prompt.load_text("历史聊天的草稿")
+        await pilot.pause(.65)
+        assert draft_store.read()["drafts"]['["thread", "a"]']["text"] == prompt.text
+        await first.new_draft(str(folder), "project-a")
+        prompt.load_text("新项目里的草稿")
+        first.chat.attachments.append(str(attachment))
+        assert first.save_draft(first.chat)
+        await first.new_draft(str(folder), "project-b")
+        assert not prompt.text and not first.chat.attachments
+        await first.new_draft(str(folder), "project-a")
+        assert prompt.text == "新项目里的草稿"
+        prompt.load_text("退出前刚补的一句")
+        with patch("main.STATE_PATH", folder / "ui.json"):
+            await first.action_close_client()
+    attachment.unlink()
+    second = client()
+    async with second.run_test() as pilot:
+        await second.restore_last_chat()
+        prompt = second.query_one("#prompt", TextArea)
+        assert second.chat.project_id == "project-a" and prompt.text == "退出前刚补的一句"
+        assert "文件缺失" in str(second.query_one("#attachments").content)
+        await second.action_send_prompt().wait()
+        assert not any(method == "thread/start" for method, _ in second.backend.requests)
+        attachment.write_text("fixture", encoding="utf-8")
+        second.backend.reject = True
+        await second.action_send_prompt().wait()
+        assert prompt.text == "退出前刚补的一句"
+        state = draft_store.read()
+        assert state["last"] == ["thread", "project-thread"]
+        assert len(state["drafts"]) == 2
+    third = client()
+    async with third.run_test() as pilot:
+        await third.restore_last_chat()
+        prompt = third.query_one("#prompt", TextArea)
+        assert prompt.text == "退出前刚补的一句" and third.chat.attachments == [str(attachment)]
+        assert not any(method == "turn/start" for method, _ in third.backend.requests)
+        await third.action_send_prompt().wait()
+        assert not prompt.text and not third.chat.attachments and len(draft_store.read()["drafts"]) == 1
+        await third.open_thread("a").wait()
+        assert prompt.text == "历史聊天的草稿"
+    print("PASS: draft autosave, restart, project isolation, missing files, uncertain and confirmed sends")
+
+
 if __name__ == "__main__":
     launcher = Path(__file__).with_name("main.py")
     result = subprocess.run(
@@ -556,6 +1011,10 @@ if __name__ == "__main__":
     )
     assert "Codex Light TUI" in result.stdout and "--handoff-ready" in result.stdout
     check_local_paths()
-    for case in (run, run_commands, run_model_and_status, run_btw_resume, run_jump_latest):
-        with TemporaryDirectory(prefix="tui-test-") as isolated, patch("btw_state.INDEX_PATH", Path(isolated) / "btw.json"):
+    for case in (run, run_commands, run_model_and_status, run_btw_resume, run_jump_latest,
+                 run_plugins, run_skills, run_rename, run_copy_selection, run_long_user_messages,
+                 run_project_sections, run_draft_recovery):
+        with TemporaryDirectory(prefix="tui-test-") as isolated, \
+                patch("btw_state.INDEX_PATH", Path(isolated) / "btw.json"), \
+                patch("draft_store.PATH", Path(isolated) / "draft.json"):
             asyncio.run(asyncio.wait_for(case(), 20))
