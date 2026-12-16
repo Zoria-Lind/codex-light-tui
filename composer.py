@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 from uuid import uuid4
 
+from textual import work
 from textual.widgets import TextArea
 
 
@@ -20,6 +21,14 @@ class Composer(TextArea):
         if self.read_only:
             return
         key = event.key
+        if key in {"alt+ctrl+v", "ctrl+alt+v", "ctrl+v"}:
+            event.stop()
+            event.prevent_default()
+            if self.submit_message is None:
+                self.app.paste_clipboard(allow_text=True)
+            else:
+                self.paste_side_text()
+            return
         if key in {"up", "down", "escape"}:
             handler = self.menu_key if self.submit_message is not None else self.app.slash_menu_key
             if handler is not None and handler(key):
@@ -37,21 +46,31 @@ class Composer(TextArea):
                 return
             await super()._on_key(event)
             return
-        if key in {"enter", "shift+enter", "ctrl+j", "ctrl+alt+v", "ctrl+v"}:
+        if key in {"enter", "shift+enter", "ctrl+j"}:
             event.stop()
             event.prevent_default()
             if key == "enter":
                 self.app.action_send_prompt()
-            elif key in {"shift+enter", "ctrl+j"}:
-                self.insert_paste("\n")
             else:
-                self.app.paste_clipboard(allow_text=key == "ctrl+v")
+                self.insert_paste("\n")
         else:
             await super()._on_key(event)
 
     def insert_paste(self, text):
         result = self.replace(text, *self.selection, maintain_selection_offset=False)
         self.move_cursor(result.end_location)
+
+    @work(group="side-clipboard", exclusive=True)
+    async def paste_side_text(self):
+        chat = self.app.btw.current
+        if chat is None:
+            return
+        try:
+            _, text = await read_clipboard(allow_text=True, allow_image=False)
+            if text and self.app.btw.current is chat:
+                self.insert_paste(text.replace("\r\n", "\n"))
+        except OSError as error:
+            self.app.status(error)
 
 
 CLIPBOARD_READ = r"""
@@ -67,6 +86,12 @@ for ($attempt = 0; $attempt -lt 3; $attempt++) {
     }
 }
 if ($null -eq $data) { exit 0 }
+if ($env:CODEX_LIGHT_PASTE_IMAGE -eq '0') {
+    if ($data.GetDataPresent([System.Windows.Forms.DataFormats]::UnicodeText)) {
+        [Console]::Write($data.GetData([System.Windows.Forms.DataFormats]::UnicodeText))
+    }
+    exit 0
+}
 if ($data.GetDataPresent('PNG')) {
     $png = $data.GetData('PNG')
     if ($png -is [System.IO.MemoryStream]) {
@@ -92,13 +117,14 @@ if ($env:CODEX_LIGHT_PASTE_TEXT -eq '1' -and $clipboard::ContainsText()) {
 """
 
 
-async def read_clipboard(allow_text):
+async def read_clipboard(allow_text, *, allow_image=True):
     directory = Path(__file__).with_name(".pasted-images")
     directory.mkdir(exist_ok=True)
     path = directory / f"paste-{uuid4().hex[:12]}.png"
     env = os.environ | {
         "CODEX_LIGHT_PASTE_DEST": str(path),
         "CODEX_LIGHT_PASTE_TEXT": str(int(allow_text)),
+        "CODEX_LIGHT_PASTE_IMAGE": str(int(allow_image)),
     }
     process = await asyncio.create_subprocess_exec(
         "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", CLIPBOARD_READ,

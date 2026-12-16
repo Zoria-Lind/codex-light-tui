@@ -14,7 +14,7 @@ from textual.widgets import Button, Input, OptionList, Select, TextArea, Tree
 
 from backend import CodexError, ConnectionInterrupted
 import draft_store
-from dialogs import Approval, Picker, ProjectDialog, Questions, RenameDialog, StatusDialog
+from dialogs import Approval, McpDialog, Picker, ProjectDialog, Questions, RenameDialog, StatusDialog
 from main import CodexLight
 from plugins import PAGE_SIZE, Plugins
 from skills import Skills
@@ -146,7 +146,7 @@ async def run_commands():
             main.attachments.append("keep.png")
             prompt.focus()
             await pilot.press("slash")
-            assert menu.display and menu.option_count == 6
+            assert menu.display and menu.option_count == 7
             await pilot.press("escape")
             assert not menu.display and prompt.text == "/"
             prompt.load_text("/c")
@@ -252,6 +252,7 @@ async def run_model_and_status():
 
             detail = await status()
             assert "共享后端" in detail and "缓存命中率 · 暂无数据" in detail and "账号额度 · 暂无数据" in detail
+            assert "上下文窗口 · 暂无数据" in detail
             await pick("#model-picker", 1, "选择模型")
             assert main.model == "main-model", main.model
             await pick("#effort-picker", 1, "选择思考强度")
@@ -280,11 +281,21 @@ async def run_model_and_status():
             calls = [(p["threadId"], p["model"], p["effort"]) for method, p in backend.requests if method == "turn/start"]
             assert calls == [("side-a", "side-model", "high"), ("a", "main-model", "low")]
             assert backend.active == {"a", "side-a"}
-            main.usage = {"last": {"inputTokens": 20, "cachedInputTokens": 5},
-                          "total": {"inputTokens": 100, "cachedInputTokens": 80}}
+            usage = {"last": {"inputTokens": 20, "cachedInputTokens": 5, "totalTokens": 96_000},
+                     "total": {"inputTokens": 100, "cachedInputTokens": 80, "totalTokens": 600_000},
+                     "modelContextWindow": None}
+            async def report_usage():
+                await app.backend_event({"method": "thread/tokenUsage/updated",
+                                         "params": {"threadId": "a", "tokenUsage": dict(usage)}})
+
+            await report_usage()
+            assert "上下文窗口 · 已用 96,000 tokens · 上限未知" in await status()
+            usage["modelContextWindow"] = 272_000
+            await report_usage()
             backend.quota = {"primary": {"windowDurationMins": 300, "usedPercent": 12}}
             detail = await status()
-            assert all(x in detail for x in ("Main Model", "low", "25.0%", "80.0%", "5h额度已用 12%")), detail
+            assert all(x in detail for x in ("Main Model", "low", "25.0%", "80.0%", "5h额度已用 12%",
+                                              "上下文窗口 · 已用 96,000 / 272,000 tokens · 35.3%")), detail
             backend.quota = CodexError("quota refusal")
             detail = await status()
             assert "上次读取值" in detail and "额度刷新失败：quota refusal" in detail
@@ -294,6 +305,73 @@ async def run_model_and_status():
             assert "未连接" in detail and "上次读取值" in detail
             assert reads == sum(method == "account/rateLimits/read" for method, _ in backend.requests)
     print("PASS: independent BTW model and effort, settings retained, /status empty, populated, failed refresh, offline")
+
+
+async def run_mcp():
+    pages = [
+        {"data": [{"name": "fixture", "runtimeStatus": "connected", "authStatus": "oAuth",
+                   "tools": {"lookup": {}}}], "nextCursor": "page-2"},
+        CodexError("test failure"),
+        {"data": [{"name": "older", "authStatus": "notLoggedIn", "toolsError": "unavailable"}]},
+        {"data": []},
+        CodexError("thread not found: fixture-history"),
+        {"data": [{"name": "global-fixture", "authStatus": "unknown"}]},
+    ]
+
+    class McpBackend(TestBackend):
+        async def request(self, method, params=None):
+            if method != "mcpServerStatus/list":
+                return await super().request(method, params)
+            self.requests.append((method, params))
+            page = pages.pop(0)
+            if isinstance(page, Exception):
+                raise page
+            return page
+
+    with patch("main.read_state", return_value={}):
+        app = TestApp()
+        app.backend = McpBackend(app, {})
+        async with app.run_test(size=(95, 38)) as pilot:
+            app.connected = True
+            app.chat.current = {"id": "fixture-thread"}
+            prompt = app.query_one("#prompt", TextArea)
+            prompt.focus()
+            prompt.load_text("/mc")
+            await pilot.pause()
+            assert app.query_one("#slash-commands", OptionList).option_count == 1
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            dialog = app.screen
+            assert isinstance(dialog, McpDialog)
+            assert "已连接" in str(dialog.query_one("#mcp-details").render())
+            assert "lookup" in str(dialog.query_one("#mcp-details").render())
+            await pilot.click("#mcp-next")
+            await app.workers.wait_for_complete()
+            assert "无法读取" in str(dialog.query_one("#mcp-status").render())
+            assert "lookup" in str(dialog.query_one("#mcp-details").render())
+            await pilot.pause(.25)
+            await pilot.click("#mcp-next")
+            await app.workers.wait_for_complete()
+            detail = str(dialog.query_one("#mcp-details").render())
+            assert all(label in detail for label in ("older", "未登录", "暂无数据", "读取失败"))
+            assert dialog.query_one("#mcp-next", Button).disabled
+            await pilot.press("escape")
+            app.chat.current = None
+            app.run_slash_command("/mcp")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert "暂无 MCP 服务器" in str(app.screen.query_one("#mcp-status").render())
+            await pilot.press("escape")
+            app.chat.current = {"id": "fixture-history"}
+            app.run_slash_command("/mcp")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert "全局配置" in str(app.screen.query_one("#mcp-status").render())
+            assert "global-fixture" in str(app.screen.query_one("#mcp-details").render())
+            queries = [params for method, params in app.backend.requests if method == "mcpServerStatus/list"]
+            assert [params.get("cursor") for params in queries] == [None, "page-2", "page-2", None, None, None]
+            assert [params.get("threadId") for params in queries] == ["fixture-thread"] * 3 + [None, "fixture-history", None]
+    print("PASS: /mcp menu, thread scope, server status, pagination, retry and empty list")
 
 
 async def run_btw_resume():
@@ -777,6 +855,48 @@ async def run_rename():
     print("PASS: rename modal, cancellation, failure retention and target isolation")
 
 
+async def run_panel_widths():
+    with TemporaryDirectory() as folder, patch("main.STATE_PATH", Path(folder) / "ui.json"):
+        app = TestApp()
+        async with app.run_test(size=(150, 45)) as pilot:
+            app.set_btw_visible(True)
+            await pilot.pause()
+            left, right = (app.query_one(key) for key in ("#sidebar", "#btw-panel"))
+            for key, delta, widths in (("#sidebar-divider", 13, (48, 45)),
+                                       ("#btw-panel-divider", 10, (48, 35))):
+                divider = app.query_one(key)
+                x, y = divider.region.offset
+                await pilot.mouse_down(divider, offset=(0, 2))
+                await pilot.hover(offset=(x + delta, y + 2))
+                assert (left.region.width, right.region.width) == widths
+                await pilot.mouse_up(offset=(x + delta, y + 2))
+            app.action_sidebar()
+            app.set_btw_visible(False)
+            assert not any(app.query_one(key).display for key in ("#sidebar-divider", "#btw-panel-divider"))
+            app.action_search()
+            app.set_btw_visible(True)
+            await pilot.resize_terminal(65, 40)
+            await pilot.pause()
+            actions = app.query_one("#sidebar-project-actions")
+            create = app.query_one("#new-project", Button)
+            assert actions.has_class("stacked") and create.region.width == actions.content_size.width
+            await pilot.resize_terminal(80, 40)
+            await pilot.pause()
+            narrow = (left.region.width, app.query_one("#main").region.width, right.region.width)
+            assert narrow[0] < 48 and narrow[2] < 35 and narrow[1] >= 16, narrow
+            await pilot.resize_terminal(150, 45)
+            await pilot.pause()
+            assert (left.region.width, right.region.width) == (48, 35)
+            assert not actions.has_class("stacked")
+        reopened = TestApp()
+        async with reopened.run_test(size=(150, 45)) as pilot:
+            reopened.set_btw_visible(True)
+            await pilot.pause()
+            assert reopened.query_one("#sidebar").region.width == 48
+            assert reopened.query_one("#btw-panel").region.width == 35
+    print("PASS: independent divider drags, collapse, narrow layout and restart")
+
+
 async def run_copy_selection():
     with patch("main.read_state", return_value={}), patch("main.copy_clipboard") as clipboard:
         app = TestApp()
@@ -792,6 +912,77 @@ async def run_copy_selection():
                 clipboard.assert_awaited_once_with(expected)
                 clipboard.reset_mock()
     print("PASS: clipboard strips trailing horizontal whitespace and preserves line breaks and indentation")
+
+
+async def run_long_paste():
+    from threading import Event
+    from unittest.mock import Mock
+
+    from textual.drivers import win32
+    from textual.events import Paste
+    from terminal_input import UnicodeEventMonitor
+
+    body = "中" * 1017 + "🙂\n" + "中文及符号 <>&\n" * 8_000 + "末尾🙂"
+    wire = ("\x1b[200~" + body + "\x1b[201~").encode("utf-16-le")
+    offset = 0
+    finished = Event()
+    events = []
+
+    def read_input(console, records, limit, count):
+        nonlocal offset
+        chunk = wire[offset:offset + limit * 2]
+        for index in range(0, len(chunk), 2):
+            record = records._obj[index // 2]
+            record.EventType = 1
+            record.Event.KeyEvent.bKeyDown = True
+            record.Event.KeyEvent.uChar.UnicodeChar = chr(int.from_bytes(chunk[index:index + 2], "little"))
+        count._obj.value = len(chunk) // 2
+        offset += len(chunk)
+        if offset == len(wire):
+            finished.set()
+        return True
+
+    # The high surrogate is exactly the last UTF-16 code unit in the first read.
+    app_log = Mock()
+    monitor = UnicodeEventMonitor(asyncio.get_running_loop(), app_log, finished, events.append)
+    with patch.object(win32, "GetStdHandle", return_value=1), patch.object(win32, "wait_for_handles", return_value=0), \
+            patch.object(win32.KERNEL32, "ReadConsoleInputW", side_effect=read_input):
+        monitor.run()
+    app_log.log.error.assert_not_called()
+    assert [event.text for event in events if isinstance(event, Paste)] == [body]
+
+    with patch("main.read_state", return_value={}), patch("main.read_clipboard", return_value=(None, body)), \
+            patch("composer.read_clipboard", return_value=(None, body)) as side_clipboard:
+        app = TestApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.chat.current = {"id": "test-thread"}
+            app.btw.parent_id = "test-thread"
+            app.set_btw_visible(True)
+            with patch.object(app, "save_draft"), patch.object(app, "action_send_prompt") as send, \
+                    patch.object(app.btw.prompt, "submit_message") as send_btw:
+                for prompt in (app.query_one("#prompt"), app.btw.prompt):
+                    prompt.focus()
+                    await pilot.pause()
+                    await app.on_event(Paste(body))
+                    await pilot.pause()
+                    assert prompt.text == body
+                    prompt.clear()
+                app.query_one("#prompt").focus()
+                await pilot.press("ctrl+v")
+                await app.workers.wait_for_complete()
+                assert app.query_one("#prompt").text == body
+                app.query_one("#prompt").clear()
+                await pilot.click("#paste-image")
+                await app.workers.wait_for_complete()
+                assert app.query_one("#prompt").text == body
+                app.btw.prompt.focus()
+                await pilot.press("alt+ctrl+v")
+                await app.workers.wait_for_complete()
+                side_clipboard.assert_awaited_once_with(allow_text=True, allow_image=False)
+                assert app.btw.prompt.text == body
+                send.assert_not_called()
+                send_btw.assert_not_called()
+    print("PASS: long Unicode paste across console reads, both composers, and Windows clipboard shortcut")
 
 
 async def run_long_user_messages():
@@ -1013,7 +1204,7 @@ if __name__ == "__main__":
     check_local_paths()
     for case in (run, run_commands, run_model_and_status, run_btw_resume, run_jump_latest,
                  run_plugins, run_skills, run_rename, run_copy_selection, run_long_user_messages,
-                 run_project_sections, run_draft_recovery):
+                 run_project_sections, run_draft_recovery, run_panel_widths, run_long_paste, run_mcp):
         with TemporaryDirectory(prefix="tui-test-") as isolated, \
                 patch("btw_state.INDEX_PATH", Path(isolated) / "btw.json"), \
                 patch("draft_store.PATH", Path(isolated) / "draft.json"):

@@ -80,6 +80,97 @@ class StatusDialog(CancellableDialog):
         self.query_one("#status-details", Static).update(Text(detail))
 
 
+class McpDialog(CancellableDialog):
+    RUNTIME = {"notStarted": "未启动", "starting": "启动中", "connected": "已连接",
+               "authenticationRequired": "需要授权", "failed": "连接失败",
+               "cancelled": "已取消", "disabled": "已停用"}
+    AUTH = {"unknown": "未知", "unsupported": "不支持授权", "notLoggedIn": "未登录",
+            "bearerToken": "Bearer Token", "oAuth": "OAuth"}
+
+    def __init__(self, backend, thread_id):
+        super().__init__()
+        self.backend = backend
+        self.thread_id = thread_id
+        self.cursor = None
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Label("MCP · 服务器")
+            yield Label("正在读取…", id="mcp-status", markup=False)
+            with VerticalScroll(classes="dialog-body"):
+                yield Static("", id="mcp-details", markup=False)
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("下一页", id="mcp-next", disabled=True)
+                yield Button("关闭", id="cancel-dialog", variant="primary")
+
+    def on_mount(self):
+        self.load_page()
+
+    @on(Button.Pressed, "#mcp-next")
+    def next_page(self, event):
+        event.stop()
+        self.load_page()
+
+    async def fetch_page(self, params):
+        try:
+            return await self.backend.request("mcpServerStatus/list", params)
+        except CodexError as error:
+            if not self.thread_id or self.cursor or not str(error).startswith("thread not found:"):
+                raise
+            # History can be visible even when the thread has no active runtime.
+            params = {key: value for key, value in params.items() if key != "threadId"}
+            page = await self.backend.request("mcpServerStatus/list", params)
+            self.thread_id = None
+            return page
+
+    @work(exclusive=True)
+    async def load_page(self):
+        notice = self.query_one("#mcp-status", Label)
+        button = self.query_one("#mcp-next", Button)
+        button.disabled = True
+        notice.update("正在读取…")
+        params = {"limit": 10, "detail": "toolsAndAuthOnly"}
+        if self.thread_id:
+            params["threadId"] = self.thread_id
+        if self.cursor:
+            params["cursor"] = self.cursor
+        try:
+            if not self.app.connected:
+                raise CodexError("未连接")
+            page = await self.fetch_page(params)
+        except (CodexError, OSError, TimeoutError):
+            notice.update("无法读取 MCP 状态，请检查后端连接。")
+            button.label = "重试"
+            button.disabled = False
+            return
+        rows = page["data"]
+        detail = Text()
+        for row in rows:
+            if detail:
+                detail.append("\n\n")
+            detail.append(row["name"], style="bold")
+            runtime = row.get("runtimeStatus")
+            auth = row.get("authStatus")
+            detail.append(f"\n运行 · {self.RUNTIME.get(runtime, runtime or '暂无数据')}  "
+                          f"授权 · {self.AUTH.get(auth, auth or '未知')}")
+            tools = row.get("tools") or {}
+            if row.get("toolsError"):
+                detail.append("\n工具 · 读取失败")
+            else:
+                detail.append(f"\n工具 · {len(tools)} 项")
+                for name in sorted(tools):
+                    detail.append(f"\n  {name}")
+        self.query_one("#mcp-details", Static).update(detail)
+        self.query_one(VerticalScroll).scroll_home(animate=False)
+        scope = "当前聊天" if self.thread_id else "全局配置"
+        count = f"本页 {len(rows)} 个服务器" if rows else "暂无 MCP 服务器"
+        notice.update(f"{scope} · {count}")
+        next_cursor = page.get("nextCursor")
+        self.cursor = next_cursor if next_cursor != self.cursor else None
+        button.label = "下一页"
+        button.disabled = not self.cursor
+
+
 class PathDialog(CancellableDialog):
     def __init__(self, root, images, mode):
         super().__init__()

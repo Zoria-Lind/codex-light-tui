@@ -90,3 +90,20 @@ Remove-Item Env:CODEX_LIGHT_SERVER_URL, Env:CODEX_LIGHT_SERVER_TOKEN -ErrorActio
 ```
 
 此时 TUI 会为自己启动独立 App Server。官方桌面可再通过 Windows 开始菜单正常打开。回退操作只涉及此副本的连接记录，会话仍保存在原来的 `CODEX_HOME`。
+
+## 可选：将新项目登记到桌面侧栏
+
+此功能默认关闭。它依赖 Windows 桌面端的内部配置格式和本地 state_5.sqlite 索引，桌面更新后可能失效。仅在同一台电脑、同一账户、同一 CODEX_HOME 且已按上文确认共享连接后使用。请勿与其他用户共用此源码目录。
+
+1. 在源码目录下打开 PowerShell，用以下命令启动一次启用登记的 TUI。
+
+   ```powershell
+   $env:CODEX_LIGHT_PROJECT_SYNC = "1"
+   .\start.cmd
+   ```
+
+2. 在 TUI 新建本地项目，按需选择分区。退出官方桌面，包括托盘，保持 TUI 运行。等待期间请勿再次启动桌面或编辑其配置。
+3. 查看 `.shared-runtime/project-sync/status.txt`。出现 `registered` 且 pending 为 0 后重开桌面，核对项目目录和聊天。已有映射、同目录冲突、云端绑定或分区失效会跳过，队列中标记为 `.skipped`。
+4. 后续从新的 PowerShell 窗口正常启动即可停用。已经排队的进程仍会等待桌面退出。若中途重启电脑，可按第 1 步再次启动以恢复待办。
+
+只在首次登记时导入分区。后续在 TUI 移动分区仍仅影响本地显示。登记程序只读访问索引，写入前会在 CODEX_HOME 生成 `.codex-global-state.*.pre-project-sync` 备份。备份含私人信息，请勿上传。需要恢复时，先完全退出桌面、确认登记进程已结束，另存当前 `.codex-global-state.json`，再用对应备份替换它。恢复会撤销备份之后的其他桌面偏好调整。

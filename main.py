@@ -25,7 +25,7 @@ from textual.worker import WorkerCancelled
 from backend import Backend, CodexError, ConnectionInterrupted, codex_environment
 from btw import BtwPanel
 from composer import Composer, copy_clipboard, read_clipboard
-from dialogs import Approval, PathDialog, Picker, ProjectDialog, Questions, RenameDialog, Settings, StatusDialog
+from dialogs import Approval, McpDialog, PathDialog, Picker, ProjectDialog, Questions, RenameDialog, Settings, StatusDialog
 from shared_state import RESIDENT_TASK, STATUS, read_endpoint
 from sidebar import catalog, desktop_preferences
 from transcript import ToolBlock, TranscriptPane, local_link_path, markdown, message_block, submitted_text, tool_detail
@@ -44,7 +44,8 @@ THREAD_LIST_OPTIONS = {
 }
 QUESTION_CONFIG = {"features.default_mode_request_user_input": True}
 SLASH_COMMANDS = {"/compact": "压缩当前上下文", "/btw": "打开右侧支线", "/status": "查看状态与用量",
-                  "/plugins": "浏览和管理插件", "/skills": "查看和管理技能", "/rename": "重命名当前对话"}
+                  "/plugins": "浏览和管理插件", "/skills": "查看和管理技能", "/rename": "重命名当前对话",
+                  "/mcp": "查看 MCP 服务器与工具"}
 FOREST = Theme(
     name="codex-forest", primary="#24543d", secondary="#375747", accent="#87ba9c",
     foreground="#efefed", background="#121412", surface="#1a1e1a", panel="#202620",
@@ -132,6 +133,62 @@ class ChatState:
     scroll_y: float | None = None
 
 
+class ProjectActions(Horizontal):
+    def on_resize(self, event):
+        self.set_class(event.size.width < 26, "stacked")
+
+
+class PanelDivider(Static):
+    ALLOW_SELECT = False
+
+    def __init__(self, panel_id, direction, default_width):
+        super().__init__(id=f"{panel_id}-divider", classes="panel-divider")
+        self.panel_id = panel_id
+        self.direction = direction
+        self.default_width = default_width
+        self.state_key = f"{panel_id}_width"
+        self.drag_start = None
+        self.tooltip = "拖动调整栏宽"
+
+    @property
+    def panel(self):
+        return self.parent.query_one(f"#{self.panel_id}")
+
+    def on_mouse_down(self, event):
+        if event.button == 1:
+            self.drag_start = event.screen_x, self.panel.region.width, self.panel.styles.width
+            self.capture_mouse()
+            self.add_class("dragging")
+            event.stop()
+
+    def resize_at(self, x):
+        start_x, start_width, preferred = self.drag_start
+        delta = (x - start_x) * self.direction
+        maximum = int(self.parent.content_size.width * self.panel.styles.max_width.value / 100)
+        width = min(max(maximum, start_width), max(12, start_width + delta))
+        self.panel.styles.width = preferred if width == start_width or maximum < 12 else width
+
+    def on_mouse_move(self, event):
+        if self.drag_start is not None:
+            self.resize_at(event.screen_x)
+            event.stop()
+
+    def on_mouse_up(self, event):
+        if self.drag_start is None or event.button != 1:
+            return
+        self.resize_at(event.screen_x)
+        changed = self.panel.styles.width != self.drag_start[2]
+        self.drag_start = None
+        self.release_mouse()
+        self.remove_class("dragging")
+        event.stop()
+        if changed:
+            try:
+                write_state({**read_state(strict=True), self.state_key: int(self.panel.styles.width.value)})
+            except (OSError, ValueError) as error:
+                self.app.status(f"栏宽已调整，保存失败：{error}")
+
+
 class CodexLight(App):
     CSS_PATH = "app.tcss"
     ENABLE_COMMAND_PALETTE = False
@@ -199,9 +256,10 @@ class CodexLight(App):
                 tree.root.expand()
                 yield tree
                 yield Button("＋ 新聊天", id="new-chat")
-                with Horizontal(id="sidebar-project-actions"):
+                with ProjectActions(id="sidebar-project-actions"):
                     yield Button("＋ 新建项目", id="new-project")
                     yield Button("移动分区", id="move-project", disabled=True, tooltip="先选中侧栏中的项目")
+            yield PanelDivider("sidebar", 1, 35)
             with Vertical(id="main"):
                 with Horizontal(id="thread-bar"):
                     yield Label("选中一条聊天继续", id="thread-title")
@@ -216,12 +274,13 @@ class CodexLight(App):
                 with Horizontal(id="compose-actions"):
                     yield Label("Enter 发送 · Shift+Enter 换行 · / 命令", id="compose-hint")
                     yield Button("附件", id="attach")
-                    yield Button("粘贴图", id="paste-image", tooltip="粘贴 Windows 剪贴板中的图片")
+                    yield Button("粘贴", id="paste-image", tooltip="粘贴文字或图片 · Ctrl+Alt+V")
                     yield Button("移除", id="remove-attachment", disabled=True, tooltip="选择一项待发送附件移除")
                     yield Button("清空", id="clear-attachments", disabled=True, tooltip="清空待发送附件")
                     yield Button("看图", id="image")
                     yield Button("停止", id="stop", disabled=True)
                     yield Button("发送", id="send", variant="primary", disabled=True)
+            yield PanelDivider("btw-panel", -1, 45)
             yield self.btw
         yield Label("正在连接本机 Codex…", id="status", markup=False)
         with Horizontal(id="bottom-bar"):
@@ -241,6 +300,10 @@ class CodexLight(App):
         self.query_one("#pending-request").display = False
         self.query_one("#slash-commands").display = False
         self.btw.display = False
+        for divider in self.query(PanelDivider):
+            width = self.state.get(divider.state_key)
+            divider.panel.styles.width = width if type(width) is int and width >= 12 else divider.default_width
+        self.update_dividers()
         self.btw.update_controls()
         self.set_interval(0.15, self.render_live)
         self.set_interval(0.35, self.render_activity)
@@ -292,6 +355,11 @@ class CodexLight(App):
         else:
             self.activity_step = 0
 
+    def desktop_sync_enabled(self):
+        return (os.environ.get("CODEX_LIGHT_PROJECT_SYNC") == "1"
+                and getattr(self.backend, "shared_mode", False)
+                and STATE_PATH.parent == Path(__file__).parent)
+
     @work
     async def connect(self):
         if self.connecting:
@@ -306,6 +374,12 @@ class CodexLight(App):
                 raise CodexError("桌面接力需要共享后端。")
             await self.backend.start()
             self.connected = True
+            if self.desktop_sync_enabled():
+                from desktop_projects import resume
+                try:
+                    resume(self.desktop_state_path.parent)
+                except OSError:
+                    self.notify("桌面项目同步未启动", severity="warning")
             self.btw.update_controls()
             self.update_send_controls()
             mode = "共享 Codex 后端" if self.backend.shared_url else "本机 Codex"
@@ -346,6 +420,17 @@ class CodexLight(App):
             preferences = await asyncio.to_thread(desktop_preferences)
             layout_changed = preferences != self.sidebar_preferences
             self.sidebar_preferences = preferences
+            if self.desktop_sync_enabled():
+                from desktop_projects import QUEUE
+                for pid, target in list(self.project_sections.items()):
+                    if preferences[1].get(pid) != pid:
+                        continue
+                    done = QUEUE / (pid + ".done")
+                    try:
+                        if done.is_file() and json.loads(done.read_bytes()) == target:
+                            del self.project_sections[pid]
+                    except (OSError, ValueError):
+                        pass
             try:
                 projects = []
                 cursor = None
@@ -912,9 +997,18 @@ class CodexLight(App):
     def action_sidebar(self):
         sidebar = self.query_one("#sidebar")
         sidebar.display = not sidebar.display
+        self.update_dividers()
+
+    def update_dividers(self):
+        both = self.btw.display and self.query_one("#sidebar").display
+        for divider in self.query(PanelDivider):
+            divider.display = divider.panel.display
+            limit = 34 if divider.panel_id == "sidebar" else 36
+            divider.panel.styles.max_width = f"{limit if both else 70}%"
 
     def action_search(self):
         self.query_one("#sidebar").display = True
+        self.update_dividers()
         self.query_one("#search", Input).focus()
 
     @work(group="automatic-sync")
@@ -1077,6 +1171,17 @@ class CodexLight(App):
         fields = [f"连接 · {connection}", f"聊天 · {title}",
                   f"模型 · {info.get('displayName') or model or '沿用 Codex 设置'}",
                   f"思考强度 · {self.effective_effort(chat, info) or '沿用 Codex 设置'}"]
+        used = (chat.usage.get("last") or {}).get("totalTokens")
+        capacity = chat.usage.get("modelContextWindow")
+        if type(used) is int and used >= 0:
+            context = f"已用 {used:,} tokens · 上限未知"
+            if type(capacity) is int and capacity > 0:
+                context = f"已用 {used:,} / {capacity:,} tokens · {used / capacity:.1%}"
+        elif type(capacity) is int and capacity > 0:
+            context = f"上限 {capacity:,} tokens · 用量暂无数据"
+        else:
+            context = "暂无数据"
+        fields.append(f"上下文窗口 · {context}")
         fields.extend(self.cache_lines(chat) or ["缓存命中率 · 暂无数据"])
         limits = self.quota_lines()
         if limits and (quota_state or not self.connected):
@@ -1152,7 +1257,7 @@ class CodexLight(App):
             elif text:
                 prompt.insert_paste(text.replace("\r\n", "\n"))
             else:
-                self.status("剪贴板中没有可粘贴的图片。")
+                self.status("剪贴板中没有可粘贴的文字或图片。" if allow_text else "剪贴板中没有可粘贴的图片。")
             prompt.focus()
         except OSError as error:
             self.status(error)
@@ -1193,13 +1298,14 @@ class CodexLight(App):
         if not any(row["id"] == project_id for row in self.projects):
             self.projects.append(project)
         message = f"项目已创建 · {name}"
-        if section:
-            try:
-                self.place_project(project_id, section)
-            except (OSError, ValueError) as error:
-                message = f"项目已创建 · 分区未保存 · {error}"
-                self.draw_tree(preserve_scroll=True)
-        else:
+        try:
+            self.place_project(project_id, section or "")
+            if self.desktop_sync_enabled():
+                from desktop_projects import enqueue
+                if enqueue(self.desktop_state_path.parent, project_id):
+                    message += " · 桌面完全退出后同步"
+        except (OSError, ValueError) as error:
+            message = f"项目已创建 · 分区或桌面同步未保存 · {error}"
             self.draw_tree(preserve_scroll=True)
         self.load_threads(refresh_projects=True)
         await self.new_draft(path, project_id)
@@ -1267,7 +1373,7 @@ class CodexLight(App):
         elif clicked in {"attach", "image", "new-chat"}:
             self.file_action("project" if clicked == "new-chat" else clicked)
         elif clicked == "paste-image":
-            self.paste_clipboard()
+            self.paste_clipboard(allow_text=True)
         elif clicked == "clear-attachments":
             self.chat.attachments.clear()
             self.chat.missing_files.clear()
@@ -1326,13 +1432,18 @@ class CodexLight(App):
         else:
             self.btw.display = False
             self.query_one("#prompt", TextArea).focus()
+        self.update_dividers()
         self.query_one("#btw-toggle", Button).label = "BTW ◂" if visible else "BTW ▸"
 
     @on(TextArea.Changed, "#prompt")
     def update_slash_menu(self, event):
         if self.draft_timer:
             self.draft_timer.stop()
-        self.draft_timer = self.set_timer(0.5, lambda: self.save_draft(self.chat))
+        def autosave():
+            if event.text_area.is_attached and self.query("#prompt"):
+                self.save_draft(self.chat)
+
+        self.draft_timer = self.set_timer(0.5, autosave)
         menu = self.query_one("#slash-commands", OptionList)
         text = event.text_area.text
         choices = [Option(f"{key}   {label}", id=key) for key, label in SLASH_COMMANDS.items()
@@ -1376,6 +1487,8 @@ class CodexLight(App):
             self.push_screen(Plugins(self.backend, self.project or str(Path.cwd())))
         elif command == "/skills":
             self.push_screen(Skills(self.backend, self.project or str(Path.cwd())))
+        elif command == "/mcp":
+            self.push_screen(McpDialog(self.backend, (self.chat.current or {}).get("id")))
         elif command == "/rename":
             chat = self.chat
             tid = (chat.current or {}).get("id")
@@ -1817,6 +1930,10 @@ def main():
     args = parser.parse_args()
     if (args.handoff_thread is None) != (args.handoff_ready is None):
         parser.error("--handoff-thread and --handoff-ready must be supplied together")
+    if sys.platform == "win32":
+        from terminal_input import install_unicode_monitor
+
+        install_unicode_monitor()
     app = CodexLight(handoff_thread=args.handoff_thread, handoff_ready=args.handoff_ready)
     app.run()
     return app.return_code

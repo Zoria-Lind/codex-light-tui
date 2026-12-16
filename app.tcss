@@ -5,11 +5,15 @@ Input, Select { background: $background; }
 #bar { background: $surface; padding: 0 1; }
 #title { width: 1fr; height: 3; content-align: left middle; text-style: bold; color: $accent; }
 #body { height: 1fr; }
-#sidebar { width: 35; max-width: 38%; height: 1fr; background: $surface; border-right: solid #323a33; padding: 0 1; }
+#sidebar { height: 1fr; background: $surface; padding: 0 1; }
+.panel-divider { width: 1; height: 1fr; background: #323a33; pointer: ew-resize; }
+.panel-divider:hover, .panel-divider.dragging { background: #658771; }
 #sidebar Button { width: 100%; }
 #sidebar-project-actions { height: 3; }
 #sidebar-project-actions Button { width: 1fr; }
-#btw-panel { width: 45; max-width: 41%; height: 1fr; border-left: solid #323a33; padding: 0 1; }
+#sidebar-project-actions.stacked { layout: vertical; height: 6; }
+#sidebar-project-actions.stacked Button { width: 100%; }
+#btw-panel { height: 1fr; padding: 0 1; }
 #btw-live { display: none; }
 #btw-status { height: 1; padding: 0 3; color: #87ba9c; text-overflow: ellipsis; }
 #btw-actions { height: 3; align-horizontal: right; }
